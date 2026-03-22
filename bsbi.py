@@ -2,13 +2,16 @@ import os
 import pickle
 import contextlib
 import heapq
-import time
 import math
+import re
 
 from index import InvertedIndexReader, InvertedIndexWriter
 from util import IdMap, sorted_merge_posts_and_tfs
-from compression import StandardPostings, VBEPostings
+from compression import StandardPostings, VBEPostings, OptPForDeltaPostings
 from tqdm import tqdm
+
+from nltk.stem import PorterStemmer
+from nltk.corpus import stopwords
 
 class BSBIIndex:
     """
@@ -23,7 +26,9 @@ class BSBIIndex:
                     VBEPostings, dsb.
     index_name(str): Nama dari file yang berisi inverted index
     """
-    def __init__(self, data_dir, output_dir, postings_encoding, index_name = "main_index"):
+
+    def __init__(self, data_dir, output_dir, postings_encoding,
+                 index_name="main_index"):
         self.term_id_map = IdMap()
         self.doc_id_map = IdMap()
         self.data_dir = data_dir
@@ -31,12 +36,15 @@ class BSBIIndex:
         self.index_name = index_name
         self.postings_encoding = postings_encoding
 
-        # Untuk menyimpan nama-nama file dari semua intermediate inverted index
+        # Untuk menyimpan nama-nama file dari semua intermediate inverted index        
         self.intermediate_indices = []
+
+        # pre-processing tools
+        self._stemmer   = PorterStemmer()
+        self._stopwords = set(stopwords.words('english'))
 
     def save(self):
         """Menyimpan doc_id_map and term_id_map ke output directory via pickle"""
-
         with open(os.path.join(self.output_dir, 'terms.dict'), 'wb') as f:
             pickle.dump(self.term_id_map, f)
         with open(os.path.join(self.output_dir, 'docs.dict'), 'wb') as f:
@@ -44,24 +52,38 @@ class BSBIIndex:
 
     def load(self):
         """Memuat doc_id_map and term_id_map dari output directory"""
-
         with open(os.path.join(self.output_dir, 'terms.dict'), 'rb') as f:
             self.term_id_map = pickle.load(f)
         with open(os.path.join(self.output_dir, 'docs.dict'), 'rb') as f:
             self.doc_id_map = pickle.load(f)
 
+    def _preprocess(self, text):
+        """
+        Tokenize, lowercase, remove non-alphabetic tokens, remove stop words,
+        and apply Porter stemming to a raw text string.
+
+        Parameters
+    `    ----------
+        text : str
+            Raw document or query text.
+
+        Returns
+        -------
+        List[str]
+            List of stemmed, filtered tokens.
+        """
+        # Tokenize: keep only alphabetic sequences; discard numbers/punctuation
+        tokens = re.findall(r'[a-zA-Z]+', text.lower())
+        return [
+            self._stemmer.stem(tok)
+            for tok in tokens
+            if tok not in self._stopwords
+        ]
+
     def parse_block(self, block_dir_relative):
         """
         Lakukan parsing terhadap text file sehingga menjadi sequence of
         <termID, docID> pairs.
-
-        Gunakan tools available untuk Stemming Bahasa Inggris
-
-        JANGAN LUPA BUANG STOPWORDS!
-
-        Untuk "sentence segmentation" dan "tokenization", bisa menggunakan
-        regex atau boleh juga menggunakan tools lain yang berbasis machine
-        learning.
 
         Parameters
         ----------
@@ -82,14 +104,21 @@ class BSBIIndex:
         Harus menggunakan self.term_id_map dan self.doc_id_map untuk mendapatkan
         termIDs dan docIDs. Dua variable ini harus 'persist' untuk semua pemanggilan
         parse_block(...).
-        """
-        dir = "./" + self.data_dir + "/" + block_dir_relative
-        td_pairs = []
-        for filename in next(os.walk(dir))[2]:
-            docname = dir + "/" + filename
-            with open(docname, "r", encoding = "utf8", errors = "surrogateescape") as f:
-                for token in f.read().split():
-                    td_pairs.append((self.term_id_map[token], self.doc_id_map[docname]))
+        """        
+        block_dir = os.path.join(self.data_dir, block_dir_relative)
+        td_pairs  = []
+
+        for filename in next(os.walk(block_dir))[2]:
+            docpath = os.path.join(block_dir, filename)
+            doc_id  = self.doc_id_map[docpath]
+
+            with open(docpath, 'r', encoding='utf-8',
+                      errors='surrogateescape') as f:
+                tokens = self._preprocess(f.read())
+
+            for token in tokens:
+                term_id = self.term_id_map[token]
+                td_pairs.append((term_id, doc_id))
 
         return td_pairs
 
@@ -114,21 +143,21 @@ class BSBIIndex:
             List of termID-docID pairs
         index: InvertedIndexWriter
             Inverted index pada disk (file) yang terkait dengan suatu "block"
-        """
-        term_dict = {}
-        term_tf = {}
+        """        
+        term_dict = {}   # termID -> set of docIDs
+        term_tf   = {}   # termID -> {docID: count}
+
         for term_id, doc_id in td_pairs:
             if term_id not in term_dict:
                 term_dict[term_id] = set()
-                term_tf[term_id] = {}
+                term_tf[term_id]   = {}
             term_dict[term_id].add(doc_id)
-            if doc_id not in term_tf[term_id]:
-                term_tf[term_id][doc_id] = 0
-            term_tf[term_id][doc_id] += 1
+            term_tf[term_id][doc_id] = term_tf[term_id].get(doc_id, 0) + 1
+
         for term_id in sorted(term_dict.keys()):
-            sorted_doc_id = sorted(list(term_dict[term_id]))
-            assoc_tf = [term_tf[term_id][doc_id] for doc_id in sorted_doc_id]
-            index.append(term_id, sorted_doc_id, assoc_tf)
+            sorted_doc_ids = sorted(term_dict[term_id])
+            assoc_tf       = [term_tf[term_id][d] for d in sorted_doc_ids]
+            index.append(term_id, sorted_doc_ids, assoc_tf)
 
     def merge(self, indices, merged_index):
         """
@@ -151,17 +180,21 @@ class BSBIIndex:
             semua intermediate InvertedIndexWriter objects.
         """
         # kode berikut mengasumsikan minimal ada 1 term
-        merged_iter = heapq.merge(*indices, key = lambda x: x[0])
+        merged_iter = heapq.merge(*indices, key=lambda x: x[0])
         curr, postings, tf_list = next(merged_iter) # first item
+
         for t, postings_, tf_list_ in merged_iter: # from the second item
             if t == curr:
-                zip_p_tf = sorted_merge_posts_and_tfs(list(zip(postings, tf_list)), \
-                                                      list(zip(postings_, tf_list_)))
-                postings = [doc_id for (doc_id, _) in zip_p_tf]
-                tf_list = [tf for (_, tf) in zip_p_tf]
+                zipped = sorted_merge_posts_and_tfs(
+                    list(zip(postings, tf_list)),
+                    list(zip(postings_, tf_list_))
+                )
+                postings = [doc_id for doc_id, _ in zipped]
+                tf_list  = [tf     for _,      tf in zipped]
             else:
                 merged_index.append(curr, postings, tf_list)
                 curr, postings, tf_list = t, postings_, tf_list_
+
         merged_index.append(curr, postings, tf_list)
 
     def retrieve_tfidf(self, query, k = 10):
@@ -223,6 +256,78 @@ class BSBIIndex:
             docs = [(score, self.doc_id_map[doc_id]) for (doc_id, score) in scores.items()]
             return sorted(docs, key = lambda x: x[0], reverse = True)[:k]
 
+    def retrieve_bm25(self, query, k=10, k1=1.5, b=0.75):
+        """
+        Perform ranked retrieval using the BM25 scoring model with
+        Term-at-a-Time (TaaT) accumulation.
+
+        BM25 scoring formula:
+            score(Q, D) = sum over query terms of:
+                IDF(t) * [tf(t,D) * (k1 + 1)] / [tf(t,D) + k1*(1-b + b*|D|/avgdl)]
+
+            where:
+                IDF(t)  = log(N / df(t))
+                |D|     = document length (number of tokens after pre-processing)
+                avgdl   = average document length across the collection
+                k1      = term frequency saturation parameter (default 1.5)
+                b       = length normalisation parameter (default 0.75)
+
+        doc_length values are pre-computed at indexing time and stored in
+        the index metadata, so no re-scanning of documents is needed here.
+
+        The query undergoes the same pre-processing pipeline (tokenization,
+        stop-word removal, Porter stemming) as the documents.
+
+        Parameters
+        ----------
+        query : str
+            Raw query string (space-separated tokens).
+        k : int
+            Number of top-ranked documents to return.
+        k1 : float
+            BM25 saturation parameter. Controls how quickly TF saturates.
+            Typical range: 1.2 – 2.0.
+        b : float
+            BM25 length normalisation parameter. b=0 disables length
+            normalisation; b=1 applies full normalisation. Default 0.75.
+
+        Returns
+        -------
+        List[Tuple[float, str]]
+            Top-k list of (score, document_path) sorted by score descending.
+            Terms not found in the collection are silently skipped.
+        """
+        if len(self.term_id_map) == 0 or len(self.doc_id_map) == 0:
+            self.load()
+
+        query_tokens = self._preprocess(query)
+
+        with InvertedIndexReader(self.index_name, self.postings_encoding,
+                                 directory=self.output_dir) as merged_index:
+            N         = len(merged_index.doc_length)
+            total_len = sum(merged_index.doc_length.values())
+            avgdl     = total_len / N if N > 0 else 1.0
+            scores    = {}
+
+            for token in query_tokens:
+                term_id = self.term_id_map[token]
+                if term_id not in merged_index.postings_dict:
+                    continue
+
+                df              = merged_index.postings_dict[term_id][1]
+                idf             = math.log(N / df)
+                postings, tf_list = merged_index.get_postings_list(term_id)
+
+                for doc_id, tf in zip(postings, tf_list):
+                    dl          = merged_index.doc_length.get(doc_id, avgdl)
+                    norm        = k1 * ((1 - b) + b * dl / avgdl)
+                    tf_score    = (tf * (k1 + 1)) / (tf + norm)
+                    scores[doc_id] = scores.get(doc_id, 0.0) + idf * tf_score
+
+            docs = [(score, self.doc_id_map[doc_id])
+                    for doc_id, score in scores.items()]
+            return sorted(docs, key=lambda x: x[0], reverse=True)[:k]
+
     def index(self):
         """
         Base indexing code
@@ -235,25 +340,33 @@ class BSBIIndex:
         """
         # loop untuk setiap sub-directory di dalam folder collection (setiap block)
         for block_dir_relative in tqdm(sorted(next(os.walk(self.data_dir))[1])):
-            td_pairs = self.parse_block(block_dir_relative)
-            index_id = 'intermediate_index_'+block_dir_relative
+            td_pairs  = self.parse_block(block_dir_relative)
+            index_id  = 'intermediate_index_' + block_dir_relative
             self.intermediate_indices.append(index_id)
-            with InvertedIndexWriter(index_id, self.postings_encoding, directory = self.output_dir) as index:
+
+            with InvertedIndexWriter(index_id, self.postings_encoding,
+                                     directory=self.output_dir) as index:
                 self.invert_write(td_pairs, index)
                 td_pairs = None
-    
+
         self.save()
 
-        with InvertedIndexWriter(self.index_name, self.postings_encoding, directory = self.output_dir) as merged_index:
+        with InvertedIndexWriter(self.index_name, self.postings_encoding,
+                                 directory=self.output_dir) as merged_index:
             with contextlib.ExitStack() as stack:
-                indices = [stack.enter_context(InvertedIndexReader(index_id, self.postings_encoding, directory=self.output_dir))
-                               for index_id in self.intermediate_indices]
+                indices = [
+                    stack.enter_context(
+                        InvertedIndexReader(index_id, self.postings_encoding,
+                                            directory=self.output_dir)
+                    )
+                    for index_id in self.intermediate_indices
+                ]
                 self.merge(indices, merged_index)
 
 
 if __name__ == "__main__":
 
-    BSBI_instance = BSBIIndex(data_dir = 'collection', \
-                              postings_encoding = VBEPostings, \
+    BSBI_instance = BSBIIndex(data_dir = 'collection',
+                              postings_encoding = OptPForDeltaPostings,
                               output_dir = 'index')
-    BSBI_instance.index() # memulai indexing!
+    BSBI_instance.index()  # start indexing!
