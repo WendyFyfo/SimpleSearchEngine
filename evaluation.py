@@ -1,6 +1,7 @@
 import re
+import math
 from bsbi import BSBIIndex
-from compression import VBEPostings
+from compression import VBEPostings, OptPForDeltaPostings
 
 ######## >>>>> sebuah IR metric: RBP p = 0.8
 
@@ -29,6 +30,82 @@ def rbp(ranking, p = 0.8):
   return (1 - p) * score
 
 
+######## >>>>> IR metric: DCG
+
+def dcg(ranking):
+  """ compute Discounted Cumulative Gain (DCG)
+
+      Parameters
+      ----------
+      ranking: List[int]
+         binary relevance vector, where 1 = relevant, 0 = not relevant
+
+      Returns
+      -------
+      Float
+        DCG score
+  """
+  score = 0.
+  for i in range(1, len(ranking) + 1):
+    pos = i - 1
+    score += ranking[pos] / math.log2(i + 1)
+  return score
+
+
+######## >>>>> IR metric: NDCG
+
+def ndcg(ranking):
+  """ compute Normalized Discounted Cumulative Gain (NDCG)
+
+      Parameters
+      ----------
+      ranking: List[int]
+         binary relevance vector
+
+      Returns
+      -------
+      Float
+        NDCG score
+  """
+  actual = dcg(ranking)
+
+  ideal_ranking = sorted(ranking, reverse=True)
+  ideal = dcg(ideal_ranking)
+
+  if ideal == 0:
+    return 0.
+  return actual / ideal
+
+
+######## >>>>> IR metric: AP
+
+def ap(ranking):
+  """ compute Average Precision (AP)
+
+      Parameters
+      ----------
+      ranking: List[int]
+         binary relevance vector
+
+      Returns
+      -------
+      Float
+        AP score
+  """
+  score = 0.
+  num_relevant = 0
+
+  for i in range(1, len(ranking) + 1):
+    pos = i - 1
+    if ranking[pos] == 1:
+      num_relevant += 1
+      score += num_relevant / i
+
+  if num_relevant == 0:
+    return 0.
+  return score / num_relevant
+
+
 ######## >>>>> memuat qrels
 
 def load_qrels(qrel_file = "qrels.txt", max_q_id = 30, max_doc_id = 1033):
@@ -51,6 +128,7 @@ def load_qrels(qrel_file = "qrels.txt", max_q_id = 30, max_doc_id = 1033):
       qrels[qid][did] = 1
   return qrels
 
+
 ######## >>>>> EVALUASI !
 
 def eval(qrels, query_file = "queries.txt", k = 1000):
@@ -60,11 +138,16 @@ def eval(qrels, query_file = "queries.txt", k = 1000):
     untuk setiap query, kembalikan top-1000 documents
   """
   BSBI_instance = BSBIIndex(data_dir = 'collection', \
-                          postings_encoding = VBEPostings, \
-                          output_dir = 'index')
+                            #postings_encoding = VBEPostings, \
+                            postings_encoding = OptPForDeltaPostings, \
+                            output_dir = 'index')
 
   with open(query_file) as file:
     rbp_scores = []
+    dcg_scores = []
+    ndcg_scores = []
+    ap_scores = []
+
     for qline in file:
       parts = qline.strip().split()
       qid = parts[0]
@@ -73,18 +156,27 @@ def eval(qrels, query_file = "queries.txt", k = 1000):
       # HATI-HATI, doc id saat indexing bisa jadi berbeda dengan doc id
       # yang tertera di qrels
       ranking = []
-      for (score, doc) in BSBI_instance.retrieve_tfidf(query, k = k):
-          did = int(re.search(r'\/.*\/.*\/(.*)\.txt', doc).group(1))
+      for (score, doc) in BSBI_instance.retrieve_bm25(query, k = k):
+          did = int(re.search(r'(\d+)\.txt$', doc).group(1))
           ranking.append(qrels[qid][did])
+
       rbp_scores.append(rbp(ranking))
+      dcg_scores.append(dcg(ranking))
+      ndcg_scores.append(ndcg(ranking))
+      ap_scores.append(ap(ranking))
 
   print("Hasil evaluasi TF-IDF terhadap 30 queries")
   print("RBP score =", sum(rbp_scores) / len(rbp_scores))
+  print("DCG score =", sum(dcg_scores) / len(dcg_scores))
+  print("NDCG score =", sum(ndcg_scores) / len(ndcg_scores))
+  print("AP score =", sum(ap_scores) / len(ap_scores))
+
 
 if __name__ == '__main__':
   qrels = load_qrels()
 
   assert qrels["Q1"][166] == 1, "qrels salah"
   assert qrels["Q1"][300] == 0, "qrels salah"
-
+  print("Assertion success")
+    
   eval(qrels)

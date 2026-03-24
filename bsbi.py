@@ -185,16 +185,19 @@ class BSBIIndex:
 
         for t, postings_, tf_list_ in merged_iter: # from the second item
             if t == curr:
-                zipped = sorted_merge_posts_and_tfs(
-                    list(zip(postings, tf_list)),
-                    list(zip(postings_, tf_list_))
-                )
-                postings = [doc_id for doc_id, _ in zipped]
-                tf_list  = [tf     for _,      tf in zipped]
+                merged = {}
+                for d, tf in zip(postings, tf_list):
+                    merged[d] = merged.get(d, 0) + tf
+
+                for d, tf in zip(postings_, tf_list_):
+                    merged[d] = merged.get(d, 0) + tf
+
+                postings = sorted(merged.keys())
+                tf_list  = [merged[d] for d in postings]
             else:
                 merged_index.append(curr, postings, tf_list)
                 curr, postings, tf_list = t, postings_, tf_list_
-
+        
         merged_index.append(curr, postings, tf_list)
 
     def retrieve_tfidf(self, query, k = 10):
@@ -236,7 +239,7 @@ class BSBIIndex:
         if len(self.term_id_map) == 0 or len(self.doc_id_map) == 0:
             self.load()
 
-        terms = [self.term_id_map[word] for word in query.split()]
+        terms = [self.term_id_map[t] for t in self._preprocess(query)]
         with InvertedIndexReader(self.index_name, self.postings_encoding, directory=self.output_dir) as merged_index:
 
             scores = {}
@@ -367,6 +370,7 @@ class BSBIIndex:
 if __name__ == "__main__":
 
     BSBI_instance = BSBIIndex(data_dir = 'collection',
+                              #postings_encoding = VBEPostings,
                               postings_encoding = OptPForDeltaPostings,
                               output_dir = 'index')
     BSBI_instance.index()  # start indexing!

@@ -251,9 +251,6 @@ class OptPForDeltaPostings:
         4. Pack "regular" values (those that fit in b bits) tightly, bit by bit.
         5. Store "exceptions" (values that don't fit in b bits) using a
            linked-list approach embedded in the packed data.
-           Each regular slot for an exception position stores the delta offset to
-           the NEXT exception position (or sentinel 0x7FFF if it is the last one).
-           The actual exception values are appended after the packed block.
 
     Block binary layout (no count header):
         [b: 1 byte]
@@ -273,7 +270,6 @@ class OptPForDeltaPostings:
     """
 
     BLOCK_SIZE = 128       # number of integers per block
-    SENTINEL   = 0x7FFF    # marks the last exception in the linked list
 
     @staticmethod
     def _pack_bits(values, b):
@@ -381,117 +377,111 @@ class OptPForDeltaPostings:
     @staticmethod
     def _encode_block(block):
         """
-        Encode a single block of integers using OptPForDelta.
+        Encode a single block of integers using a simplified OptPForDelta scheme.
 
-        Block binary layout (no exception-count header in the packed area):
-            [b           : 1 byte  — bit-width for regular values]
-            [first_exc   : 2 bytes — index of first exception, or SENTINEL if none]
-            [packed slots: ceil(BLOCK_SIZE * b / 8) bytes]
-                - regular slot  : actual value in b bits
-                - exception slot: forward delta to next exception index (in b bits);
-                  the last exception slot holds SENTINEL clamped to b bits, BUT
-                  since SENTINEL (0x7FFF = 32767) can collide with legitimate
-                  deltas when b >= 15, we also store the exception count separately
-                  so the decoder never needs to rely solely on the sentinel value.
-            [exc_count   : 2 bytes — number of exceptions]
-            [exception values: 4 bytes each, big-endian unsigned int]
+        Instead of storing exception pointers inside packed slots (which can
+        overflow due to limited bit-width), we explicitly store exception
+        positions and values.
 
-        The exception count is stored AFTER the packed area (not as a leading
-        header), so from the packed-data perspective there is still no count
-        header; the count appears only at the boundary between packed bits and
-        exception values.
+        Block binary layout:
+            [b              : 1 byte  — bit-width for regular values]
+            [packed slots   : ceil(BLOCK_SIZE * b / 8) bytes]
+                - regular slot  : value if <= threshold
+                - exception slot: set to 0 (placeholder)
+            [exc_count      : 2 bytes — number of exceptions]
+            [exc_positions  : 2 bytes each]
+            [exception vals : 4 bytes each]
+
+        This avoids pointer corruption and ensures decoding correctness.
 
         Parameters
         ----------
         block : List[int]
-            A list of non-negative integers of length exactly BLOCK_SIZE
-            (zero-padded by the caller if the original block was shorter).
+            List of integers of length BLOCK_SIZE (padded if needed)
 
         Returns
         -------
         bytes
-            Encoded block bytes.
+            Encoded block
         """
         b         = OptPForDeltaPostings._optimal_b(block)
         threshold = (1 << b) - 1
-        SENTINEL  = OptPForDeltaPostings.SENTINEL
 
-        slots    = list(block)   # copy; exception positions will be overwritten
-        exc_pos  = [i for i, v in enumerate(block) if v > threshold]
-        exc_vals = [block[i] for i in exc_pos]
+        slots    = list(block)
+        exc_pos  = []
+        exc_vals = []
 
-        # Overwrite exception slots with forward-delta linked list
-        for k, pos in enumerate(exc_pos):
-            if k + 1 < len(exc_pos):
-                slots[pos] = exc_pos[k + 1] - pos   # forward delta (>= 1)
-            else:
-                slots[pos] = SENTINEL & threshold    # end-of-list marker (clamped)
+        # Separate regular values and exceptions
+        for i, v in enumerate(block):
+            if v > threshold:
+                exc_pos.append(i)
+                exc_vals.append(v)
+                slots[i] = 0  # placeholder in packed slots
 
-        first_exc = exc_pos[0] if exc_pos else SENTINEL  # 2-byte header field
+        packed = OptPForDeltaPostings._pack_bits(slots, b)
 
-        packed    = OptPForDeltaPostings._pack_bits(slots, b)
-
-        # Exception count stored as 2 bytes right after the packed area
+        # Encode metadata
         exc_count_bytes = len(exc_pos).to_bytes(2, 'big')
-        exc_bytes       = b''.join(v.to_bytes(4, 'big') for v in exc_vals)
+        pos_bytes       = b''.join(p.to_bytes(2, 'big') for p in exc_pos)
+        val_bytes       = b''.join(v.to_bytes(4, 'big') for v in exc_vals)
 
-        header = bytes([b]) + first_exc.to_bytes(2, 'big')
-        return header + packed + exc_count_bytes + exc_bytes
-
+        header = bytes([b])
+        return header + packed + exc_count_bytes + pos_bytes + val_bytes
 
     @staticmethod
     def _decode_block(data, offset, block_size):
         """
         Decode a single block encoded by _encode_block.
 
+        This version reconstructs values using explicitly stored exception
+        positions instead of traversing a linked structure.
+
         Parameters
         ----------
         data : bytes
-            Full encoded byte string.
+            Encoded byte stream
         offset : int
-            Byte offset where this block starts inside data.
+            Current read offset
         block_size : int
-            Number of meaningful integers in this block (may be < BLOCK_SIZE
-            for the last block).
+            Number of valid values in this block
 
         Returns
         -------
         Tuple[List[int], int]
-            (decoded_values, new_offset) where new_offset points to the first
-            byte of the next block (or end of data).
+            Decoded values and updated offset
         """
-        BS           = OptPForDeltaPostings.BLOCK_SIZE
-        b            = data[offset]
-        first_exc    = int.from_bytes(data[offset + 1: offset + 3], 'big')
-        offset      += 3
+        BS = OptPForDeltaPostings.BLOCK_SIZE
 
-        packed_bytes = -(- BS * b // 8)   # ceil(BS * b / 8)
-        slots        = OptPForDeltaPostings._unpack_bits(
-                           data[offset: offset + packed_bytes], b, BS)
-        offset      += packed_bytes
+        b = data[offset]
+        offset += 1
 
-        # Read exception count (2 bytes, stored right after packed area)
+        packed_bytes = -(- BS * b // 8)
+        slots = OptPForDeltaPostings._unpack_bits(
+            data[offset: offset + packed_bytes], b, BS)
+        offset += packed_bytes
+
         exc_count = int.from_bytes(data[offset: offset + 2], 'big')
-        offset   += 2
+        offset += 2
 
-        # Read exception values
+        exc_pos = []
+        for _ in range(exc_count):
+            exc_pos.append(int.from_bytes(data[offset: offset + 2], 'big'))
+            offset += 2
+
         exc_vals = []
         for _ in range(exc_count):
             exc_vals.append(int.from_bytes(data[offset: offset + 4], 'big'))
             offset += 4
 
-        # Reconstruct: walk the forward-delta linked list starting at first_exc
-        SENTINEL = OptPForDeltaPostings.SENTINEL
-        values   = list(slots[:block_size])
-        pos      = first_exc
-        for exc_idx in range(exc_count):
+        values = list(slots[:block_size])
+
+        # Restore exceptions
+        for i in range(exc_count):
+            pos = exc_pos[i]
             if pos < block_size:
-                values[pos] = exc_vals[exc_idx]
-            if exc_idx + 1 < exc_count:
-                pos += slots[pos]   # original forward delta still in slots[]
+                values[pos] = exc_vals[i]
 
         return values, offset
-
 
     @staticmethod
     def _encode_list(numbers):
