@@ -133,43 +133,69 @@ def load_qrels(qrel_file = "qrels.txt", max_q_id = 30, max_doc_id = 1033):
 
 def eval(qrels, query_file = "queries.txt", k = 1000):
   """ 
-    loop ke semua 30 query, hitung score di setiap query,
-    lalu hitung MEAN SCORE over those 30 queries.
-    untuk setiap query, kembalikan top-1000 documents
+    Evaluate TF-IDF, BM25, and BM25+WAND across all queries.
+    Computes mean RBP, DCG, NDCG, and AP for each method.
   """
   BSBI_instance = BSBIIndex(data_dir = 'collection', \
-                            #postings_encoding = VBEPostings, \
                             postings_encoding = OptPForDeltaPostings, \
                             output_dir = 'index')
 
   with open(query_file) as file:
-    rbp_scores = []
-    dcg_scores = []
-    ndcg_scores = []
-    ap_scores = []
+    # store metrics per method
+    tfidf_scores = {'rbp': [], 'dcg': [], 'ndcg': [], 'ap': []}
+    bm25_scores  = {'rbp': [], 'dcg': [], 'ndcg': [], 'ap': []}
+    wand_scores  = {'rbp': [], 'dcg': [], 'ndcg': [], 'ap': []}
 
     for qline in file:
       parts = qline.strip().split()
       qid = parts[0]
       query = " ".join(parts[1:])
 
-      # HATI-HATI, doc id saat indexing bisa jadi berbeda dengan doc id
-      # yang tertera di qrels
-      ranking = []
-      for (score, doc) in BSBI_instance.retrieve_bm25(query, k = k):
-          did = int(re.search(r'(\d+)\.txt$', doc).group(1))
+      def build_ranking(results):
+        ranking = []
+        for (_, doc) in results:
+          match = re.search(r'(\d+)\.txt$', doc)
+          if not match:
+            continue
+          did = int(match.group(1))
           ranking.append(qrels[qid][did])
+        return ranking
 
-      rbp_scores.append(rbp(ranking))
-      dcg_scores.append(dcg(ranking))
-      ndcg_scores.append(ndcg(ranking))
-      ap_scores.append(ap(ranking))
+      # TF-IDF
+      tfidf_res = BSBI_instance.retrieve_tfidf(query, k=k)
+      ranking = build_ranking(tfidf_res)
+      tfidf_scores['rbp'].append(rbp(ranking))
+      tfidf_scores['dcg'].append(dcg(ranking))
+      tfidf_scores['ndcg'].append(ndcg(ranking))
+      tfidf_scores['ap'].append(ap(ranking))
 
-  print("Hasil evaluasi TF-IDF terhadap 30 queries")
-  print("RBP score =", sum(rbp_scores) / len(rbp_scores))
-  print("DCG score =", sum(dcg_scores) / len(dcg_scores))
-  print("NDCG score =", sum(ndcg_scores) / len(ndcg_scores))
-  print("AP score =", sum(ap_scores) / len(ap_scores))
+      # BM25 
+      bm25_res = BSBI_instance.retrieve_bm25(query, k=k)
+      ranking = build_ranking(bm25_res)
+      bm25_scores['rbp'].append(rbp(ranking))
+      bm25_scores['dcg'].append(dcg(ranking))
+      bm25_scores['ndcg'].append(ndcg(ranking))
+      bm25_scores['ap'].append(ap(ranking))
+
+      # BM25 + WAND 
+      wand_res = BSBI_instance.retrieve_bm25_wand(query, k=k)
+      ranking = build_ranking(wand_res)
+      wand_scores['rbp'].append(rbp(ranking))
+      wand_scores['dcg'].append(dcg(ranking))
+      wand_scores['ndcg'].append(ndcg(ranking))
+      wand_scores['ap'].append(ap(ranking))
+
+  def print_scores(name, scores):
+    print(f"\n{name}")
+    print("RBP  =", sum(scores['rbp'])  / len(scores['rbp']))
+    print("DCG  =", sum(scores['dcg'])  / len(scores['dcg']))
+    print("NDCG =", sum(scores['ndcg']) / len(scores['ndcg']))
+    print("AP   =", sum(scores['ap'])   / len(scores['ap']))
+
+  print("\n===== EVALUATION RESULTS =====")
+  print_scores("TF-IDF", tfidf_scores)
+  print_scores("BM25", bm25_scores)
+  print_scores("BM25 + WAND", wand_scores)
 
 
 if __name__ == '__main__':
