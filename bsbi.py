@@ -331,6 +331,119 @@ class BSBIIndex:
                     for doc_id, score in scores.items()]
             return sorted(docs, key=lambda x: x[0], reverse=True)[:k]
 
+    def retrieve_bm25_wand(self, query, k=10, k1=1.5, b=0.75):
+        """
+        Perform BM25 Top-K retrieval using the WAND (Weak AND) algorithm.
+ 
+        Instead of scoring every candidate document, WAND uses a per-term
+        upper bound UB(t) = IDF(t) * (k1+1) to skip documents that cannot
+        enter the top-K. Only documents whose accumulated UB exceeds the
+        current k-th score threshold are fully scored.
+ 
+        Parameters
+        ----------
+        query : str
+            Raw query string.
+        k : int
+            Number of top documents to return.
+        k1 : float
+            TF saturation parameter (default 1.5).
+        b : float
+            Length normalisation parameter (default 0.75).
+ 
+        Result
+        ------
+        List[Tuple[float, str]]
+            Top-k (score, doc_path) sorted by score descending.
+            Produces identical results to retrieve_bm25 but skips
+            documents that cannot reach the threshold.
+        """
+        if len(self.term_id_map) == 0 or len(self.doc_id_map) == 0:
+            self.load()
+ 
+        query_tokens = self._preprocess(query)
+ 
+        with InvertedIndexReader(self.index_name, self.postings_encoding,
+                                 directory=self.output_dir) as merged_index:
+ 
+            N     = len(merged_index.doc_length)
+            avgdl = sum(merged_index.doc_length.values()) / N if N > 0 else 1.0
+ 
+            term_data = []
+            for token in set(query_tokens):
+                term_id = self.term_id_map[token]
+                if term_id not in merged_index.postings_dict:
+                    continue
+                df = merged_index.postings_dict[term_id][1]
+                idf = math.log(N / df)
+                postings, tfs = merged_index.get_postings_list(term_id)
+                term_data.append({
+                    'postings': postings,
+                    'tfs':      tfs,
+                    'ptr':      0,
+                    'ub':       idf * (k1 + 1),
+                    'idf':      idf,
+                })
+ 
+            if not term_data:
+                return []
+ 
+            heap      = []
+            threshold = 0.0
+ 
+            def cur(td):
+                return td['postings'][td['ptr']] if td['ptr'] < len(td['postings']) else float('inf')
+ 
+            def advance_to(td, target):
+                while td['ptr'] < len(td['postings']) and td['postings'][td['ptr']] < target:
+                    td['ptr'] += 1
+ 
+            while True:
+                term_data.sort(key=cur)
+ 
+                if cur(term_data[0]) == float('inf'):
+                    break
+ 
+                # find first position where cumulative UB >= threshold
+                acc, pivot_idx = 0.0, None
+                for i, td in enumerate(term_data):
+                    if cur(td) == float('inf'):
+                        break
+                    acc += td['ub']
+                    if acc >= threshold + 1e-10 or len(heap) < k:
+                        pivot_idx = i
+                        break
+ 
+                if pivot_idx is None:
+                    break
+ 
+                pivot_doc = cur(term_data[pivot_idx])
+ 
+                if all(cur(term_data[i]) == pivot_doc for i in range(pivot_idx + 1)):
+                    score = 0.0
+                    for td in term_data:
+                        if cur(td) != pivot_doc:
+                            continue
+                        tf   = td['tfs'][td['ptr']]
+                        dl   = merged_index.doc_length.get(pivot_doc, avgdl)
+                        norm = k1 * ((1 - b) + b * dl / avgdl)
+                        score += td['idf'] * (tf * (k1 + 1)) / (tf + norm)
+                        td['ptr'] += 1
+ 
+                    if len(heap) < k:
+                        heapq.heappush(heap, (score, pivot_doc))
+                        if len(heap) == k:
+                            threshold = heap[0][0]
+                    elif score > heap[0][0]:
+                        heapq.heapreplace(heap, (score, pivot_doc))
+                        threshold = heap[0][0]
+                else:
+                    for i in range(pivot_idx):
+                        advance_to(term_data[i], pivot_doc)
+ 
+            results = [(score, self.doc_id_map[doc_id]) for score, doc_id in heap]
+            return sorted(results, key=lambda x: x[0], reverse=True)
+
     def index(self):
         """
         Base indexing code
