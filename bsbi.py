@@ -36,7 +36,7 @@ class BSBIIndex:
         self.index_name = index_name
         self.postings_encoding = postings_encoding
 
-        # Untuk menyimpan nama-nama file dari semua intermediate inverted index        
+        # Untuk menyimpan nama-nama file dari semua intermediate inverted index
         self.intermediate_indices = []
 
         # pre-processing tools
@@ -45,6 +45,7 @@ class BSBIIndex:
 
     def save(self):
         """Menyimpan doc_id_map and term_id_map ke output directory via pickle"""
+
         with open(os.path.join(self.output_dir, 'terms.dict'), 'wb') as f:
             pickle.dump(self.term_id_map, f)
         with open(os.path.join(self.output_dir, 'docs.dict'), 'wb') as f:
@@ -52,6 +53,7 @@ class BSBIIndex:
 
     def load(self):
         """Memuat doc_id_map and term_id_map dari output directory"""
+
         with open(os.path.join(self.output_dir, 'terms.dict'), 'rb') as f:
             self.term_id_map = pickle.load(f)
         with open(os.path.join(self.output_dir, 'docs.dict'), 'rb') as f:
@@ -59,26 +61,20 @@ class BSBIIndex:
 
     def _preprocess(self, text):
         """
-        Tokenize, lowercase, remove non-alphabetic tokens, remove stop words,
-        and apply Porter stemming to a raw text string.
+        Tokenize, lowercase, remove stopwords, and apply Porter stemming.
 
         Parameters
-    `    ----------
+        ----------
         text : str
             Raw document or query text.
 
         Returns
         -------
         List[str]
-            List of stemmed, filtered tokens.
+            List of stemmed tokens with stopwords removed.
         """
-        # Tokenize: keep only alphabetic sequences; discard numbers/punctuation
         tokens = re.findall(r'[a-zA-Z]+', text.lower())
-        return [
-            self._stemmer.stem(tok)
-            for tok in tokens
-            if tok not in self._stopwords
-        ]
+        return [self._stemmer.stem(t) for t in tokens if t not in self._stopwords]
 
     def parse_block(self, block_dir_relative):
         """
@@ -104,11 +100,11 @@ class BSBIIndex:
         Harus menggunakan self.term_id_map dan self.doc_id_map untuk mendapatkan
         termIDs dan docIDs. Dua variable ini harus 'persist' untuk semua pemanggilan
         parse_block(...).
-        """        
+        """
         block_dir = os.path.join(self.data_dir, block_dir_relative)
         td_pairs  = []
 
-        for filename in next(os.walk(block_dir))[2]:
+        for filename in sorted(next(os.walk(block_dir))[2]):
             docpath = os.path.join(block_dir, filename)
             doc_id  = self.doc_id_map[docpath]
 
@@ -143,9 +139,9 @@ class BSBIIndex:
             List of termID-docID pairs
         index: InvertedIndexWriter
             Inverted index pada disk (file) yang terkait dengan suatu "block"
-        """        
-        term_dict = {}   # termID -> set of docIDs
-        term_tf   = {}   # termID -> {docID: count}
+        """
+        term_dict = {}
+        term_tf   = {}
 
         for term_id, doc_id in td_pairs:
             if term_id not in term_dict:
@@ -181,23 +177,21 @@ class BSBIIndex:
         """
         # kode berikut mengasumsikan minimal ada 1 term
         merged_iter = heapq.merge(*indices, key=lambda x: x[0])
-        curr, postings, tf_list = next(merged_iter) # first item
+        curr, postings, tf_list = next(merged_iter)
 
-        for t, postings_, tf_list_ in merged_iter: # from the second item
+        for t, postings_, tf_list_ in merged_iter:
             if t == curr:
                 merged = {}
                 for d, tf in zip(postings, tf_list):
                     merged[d] = merged.get(d, 0) + tf
-
                 for d, tf in zip(postings_, tf_list_):
                     merged[d] = merged.get(d, 0) + tf
-
                 postings = sorted(merged.keys())
                 tf_list  = [merged[d] for d in postings]
             else:
                 merged_index.append(curr, postings, tf_list)
                 curr, postings, tf_list = t, postings_, tf_list_
-        
+
         merged_index.append(curr, postings, tf_list)
 
     def retrieve_tfidf(self, query, k = 10):
@@ -255,91 +249,18 @@ class BSBIIndex:
                         if tf > 0:
                             scores[doc_id] += math.log(N / df) * (1 + math.log(tf))
 
-            # Top-K
             docs = [(score, self.doc_id_map[doc_id]) for (doc_id, score) in scores.items()]
             return sorted(docs, key = lambda x: x[0], reverse = True)[:k]
 
     def retrieve_bm25(self, query, k=10, k1=1.5, b=0.75):
         """
-        Perform ranked retrieval using the BM25 scoring model with
-        Term-at-a-Time (TaaT) accumulation.
+        Perform ranked retrieval using BM25 with Term-at-a-Time (TaaT) accumulation.
 
-        BM25 scoring formula:
-            score(Q, D) = sum over query terms of:
-                IDF(t) * [tf(t,D) * (k1 + 1)] / [tf(t,D) + k1*(1-b + b*|D|/avgdl)]
+        score(Q, D) = sum_t IDF(t) * tf(t,D)*(k1+1) / (tf(t,D) + k1*(1-b + b*|D|/avgdl))
 
-            where:
-                IDF(t)  = log(N / df(t))
-                |D|     = document length (number of tokens after pre-processing)
-                avgdl   = average document length across the collection
-                k1      = term frequency saturation parameter (default 1.5)
-                b       = length normalisation parameter (default 0.75)
+        doc_length is pre-computed at index time, so no re-scanning needed.
+        Query is preprocessed the same way as documents (tokenize, stopwords, stem).
 
-        doc_length values are pre-computed at indexing time and stored in
-        the index metadata, so no re-scanning of documents is needed here.
-
-        The query undergoes the same pre-processing pipeline (tokenization,
-        stop-word removal, Porter stemming) as the documents.
-
-        Parameters
-        ----------
-        query : str
-            Raw query string (space-separated tokens).
-        k : int
-            Number of top-ranked documents to return.
-        k1 : float
-            BM25 saturation parameter. Controls how quickly TF saturates.
-            Typical range: 1.2 – 2.0.
-        b : float
-            BM25 length normalisation parameter. b=0 disables length
-            normalisation; b=1 applies full normalisation. Default 0.75.
-
-        Returns
-        -------
-        List[Tuple[float, str]]
-            Top-k list of (score, document_path) sorted by score descending.
-            Terms not found in the collection are silently skipped.
-        """
-        if len(self.term_id_map) == 0 or len(self.doc_id_map) == 0:
-            self.load()
-
-        query_tokens = self._preprocess(query)
-
-        with InvertedIndexReader(self.index_name, self.postings_encoding,
-                                 directory=self.output_dir) as merged_index:
-            N         = len(merged_index.doc_length)
-            total_len = sum(merged_index.doc_length.values())
-            avgdl     = total_len / N if N > 0 else 1.0
-            scores    = {}
-
-            for token in query_tokens:
-                term_id = self.term_id_map[token]
-                if term_id not in merged_index.postings_dict:
-                    continue
-
-                df              = merged_index.postings_dict[term_id][1]
-                idf             = math.log(N / df)
-                postings, tf_list = merged_index.get_postings_list(term_id)
-
-                for doc_id, tf in zip(postings, tf_list):
-                    dl          = merged_index.doc_length.get(doc_id, avgdl)
-                    norm        = k1 * ((1 - b) + b * dl / avgdl)
-                    tf_score    = (tf * (k1 + 1)) / (tf + norm)
-                    scores[doc_id] = scores.get(doc_id, 0.0) + idf * tf_score
-
-            docs = [(score, self.doc_id_map[doc_id])
-                    for doc_id, score in scores.items()]
-            return sorted(docs, key=lambda x: x[0], reverse=True)[:k]
-
-    def retrieve_bm25_wand(self, query, k=10, k1=1.5, b=0.75):
-        """
-        Perform BM25 Top-K retrieval using the WAND (Weak AND) algorithm.
- 
-        Instead of scoring every candidate document, WAND uses a per-term
-        upper bound UB(t) = IDF(t) * (k1+1) to skip documents that cannot
-        enter the top-K. Only documents whose accumulated UB exceeds the
-        current k-th score threshold are fully scored.
- 
         Parameters
         ----------
         query : str
@@ -350,7 +271,61 @@ class BSBIIndex:
             TF saturation parameter (default 1.5).
         b : float
             Length normalisation parameter (default 0.75).
- 
+
+        Result
+        ------
+        List[Tuple[float, str]]
+            Top-k (score, doc_path) sorted by score descending.
+            Terms not in the collection are silently skipped.
+        """
+        if len(self.term_id_map) == 0 or len(self.doc_id_map) == 0:
+            self.load()
+
+        query_tokens = self._preprocess(query)
+
+        with InvertedIndexReader(self.index_name, self.postings_encoding,
+                                 directory=self.output_dir) as merged_index:
+            N     = len(merged_index.doc_length)
+            avgdl = sum(merged_index.doc_length.values()) / N if N > 0 else 1.0
+            scores = {}
+
+            for token in query_tokens:
+                term_id = self.term_id_map[token]
+                if term_id not in merged_index.postings_dict:
+                    continue
+
+                df = merged_index.postings_dict[term_id][1]
+                idf = math.log(N / df)
+                postings, tf_list = merged_index.get_postings_list(term_id)
+
+                for doc_id, tf in zip(postings, tf_list):
+                    dl   = merged_index.doc_length.get(doc_id, avgdl)
+                    norm = k1 * ((1 - b) + b * dl / avgdl)
+                    scores[doc_id] = scores.get(doc_id, 0.0) + idf * (tf * (k1 + 1)) / (tf + norm)
+
+            docs = [(score, self.doc_id_map[doc_id]) for doc_id, score in scores.items()]
+            return sorted(docs, key=lambda x: x[0], reverse=True)[:k]
+
+    def retrieve_bm25_wand(self, query, k=10, k1=1.5, b=0.75):
+        """
+        Perform BM25 Top-K retrieval using the WAND (Weak AND) algorithm.
+
+        Instead of scoring every candidate document, WAND uses a per-term
+        upper bound UB(t) = IDF(t) * (k1+1) to skip documents that cannot
+        enter the top-K. Only documents whose accumulated UB exceeds the
+        current k-th score threshold are fully scored.
+
+        Parameters
+        ----------
+        query : str
+            Raw query string.
+        k : int
+            Number of top documents to return.
+        k1 : float
+            TF saturation parameter (default 1.5).
+        b : float
+            Length normalisation parameter (default 0.75).
+
         Result
         ------
         List[Tuple[float, str]]
@@ -360,15 +335,15 @@ class BSBIIndex:
         """
         if len(self.term_id_map) == 0 or len(self.doc_id_map) == 0:
             self.load()
- 
+
         query_tokens = self._preprocess(query)
- 
+
         with InvertedIndexReader(self.index_name, self.postings_encoding,
                                  directory=self.output_dir) as merged_index:
- 
+
             N     = len(merged_index.doc_length)
             avgdl = sum(merged_index.doc_length.values()) / N if N > 0 else 1.0
- 
+
             term_data = []
             for token in set(query_tokens):
                 term_id = self.term_id_map[token]
@@ -384,26 +359,26 @@ class BSBIIndex:
                     'ub':       idf * (k1 + 1),
                     'idf':      idf,
                 })
- 
+
             if not term_data:
                 return []
- 
+
             heap      = []
             threshold = 0.0
- 
+
             def cur(td):
                 return td['postings'][td['ptr']] if td['ptr'] < len(td['postings']) else float('inf')
- 
+
             def advance_to(td, target):
                 while td['ptr'] < len(td['postings']) and td['postings'][td['ptr']] < target:
                     td['ptr'] += 1
- 
+
             while True:
                 term_data.sort(key=cur)
- 
+
                 if cur(term_data[0]) == float('inf'):
                     break
- 
+
                 # find first position where cumulative UB >= threshold
                 acc, pivot_idx = 0.0, None
                 for i, td in enumerate(term_data):
@@ -413,12 +388,12 @@ class BSBIIndex:
                     if acc >= threshold + 1e-10 or len(heap) < k:
                         pivot_idx = i
                         break
- 
+
                 if pivot_idx is None:
                     break
- 
+
                 pivot_doc = cur(term_data[pivot_idx])
- 
+
                 if all(cur(term_data[i]) == pivot_doc for i in range(pivot_idx + 1)):
                     score = 0.0
                     for td in term_data:
@@ -429,7 +404,7 @@ class BSBIIndex:
                         norm = k1 * ((1 - b) + b * dl / avgdl)
                         score += td['idf'] * (tf * (k1 + 1)) / (tf + norm)
                         td['ptr'] += 1
- 
+
                     if len(heap) < k:
                         heapq.heappush(heap, (score, pivot_doc))
                         if len(heap) == k:
@@ -440,7 +415,7 @@ class BSBIIndex:
                 else:
                     for i in range(pivot_idx):
                         advance_to(term_data[i], pivot_doc)
- 
+
             results = [(score, self.doc_id_map[doc_id]) for score, doc_id in heap]
             return sorted(results, key=lambda x: x[0], reverse=True)
 
@@ -480,10 +455,10 @@ class BSBIIndex:
                 self.merge(indices, merged_index)
 
 
-if __name__ == "__main__":
 
-    BSBI_instance = BSBIIndex(data_dir = 'collection',
-                              #postings_encoding = VBEPostings,
-                              postings_encoding = OptPForDeltaPostings,
-                              output_dir = 'index')
-    BSBI_instance.index()  # start indexing!
+if __name__ == "__main__":
+    from cli import build_parser, make_indexer
+
+    args = build_parser('Build the BSBI index.').parse_args()
+    indexer = make_indexer(args)
+    indexer.index()
